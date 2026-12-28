@@ -21,6 +21,7 @@ use crate::category::Category;
 use crate::context::LintContext;
 use crate::requirements::RuleRequirements;
 use crate::rule::LintRule;
+use crate::rule::utils::statement::is_braceless_body;
 use crate::rule_meta::RuleMeta;
 use crate::settings::RuleSettings;
 
@@ -85,6 +86,10 @@ impl LintRule for ConstantConditionRule {
             return;
         };
 
+        let is_braceless_body = is_braceless_body(ctx);
+        // A braceless parent keeps only one statement of an alternative syntax body.
+        let (open, close) = if is_braceless_body { ("{", "}") } else { ("", "") };
+
         if is_truthy(r#if.condition) {
             if r#if.body.else_if_statements().into_iter().chain(r#if.body.else_statements()).any(has_yield) {
                 return;
@@ -118,7 +123,7 @@ impl LintRule for ConstantConditionRule {
                         }
                     }
                     IfBody::ColonDelimited(body) => {
-                        edits.push(TextEdit::delete(body.colon));
+                        edits.push(TextEdit::replace(body.colon, open));
 
                         for clause in &body.else_if_clauses {
                             edits.push(TextEdit::delete(clause.span()));
@@ -128,7 +133,7 @@ impl LintRule for ConstantConditionRule {
                             edits.push(TextEdit::delete(else_clause.span()));
                         }
 
-                        edits.push(TextEdit::delete(body.endif.span()));
+                        edits.push(TextEdit::replace(body.endif.span(), close));
                         edits.push(TextEdit::delete(body.terminator.span()));
                     }
                 }
@@ -186,7 +191,7 @@ impl LintRule for ConstantConditionRule {
 
                         edits.push(TextEdit::delete(span));
                     } else {
-                        edits.push(TextEdit::delete(r#if.span()));
+                        edits.push(TextEdit::replace(r#if.span(), if is_braceless_body { "{}" } else { "" }));
                     }
                 }
                 IfBody::ColonDelimited(body) => {
@@ -195,11 +200,11 @@ impl LintRule for ConstantConditionRule {
 
                         edits.push(TextEdit::delete(span.start_offset()..(span.end_offset() - 2)));
                     } else if let Some(else_clause) = &body.else_clause {
-                        edits.push(TextEdit::delete(r#if.r#if.span.join(else_clause.colon.span())));
-                        edits.push(TextEdit::delete(body.endif.span()));
+                        edits.push(TextEdit::replace(r#if.r#if.span.join(else_clause.colon.span()), open));
+                        edits.push(TextEdit::replace(body.endif.span(), close));
                         edits.push(TextEdit::delete(body.terminator.span()));
                     } else {
-                        edits.push(TextEdit::delete(r#if.span()));
+                        edits.push(TextEdit::replace(r#if.span(), if is_braceless_body { "{}" } else { "" }));
                     }
                 }
             });
@@ -220,6 +225,7 @@ mod tests {
     use crate::rule::tests::collect_issues;
     use crate::settings::Settings;
     use crate::test_lint_failure;
+    use crate::test_lint_fix;
     use crate::test_lint_success;
 
     test_lint_success! {
@@ -235,6 +241,37 @@ mod tests {
             if ($a |= false) {}
             if ([...$a]) {}
             if ([...$a, ...$b]) {}
+        "}
+    }
+
+    test_lint_fix! {
+        name = fix_keeps_a_body_for_a_braceless_parent,
+        rule = ConstantConditionRule,
+        code = indoc! {r"
+            <?php
+
+            if ($a) { a(); } else if (false) { b(); }
+            c();
+            if ($a) if (false) a();
+            c();
+            foreach ($a as $b) if (false): a(); endif;
+            c();
+            while ($a) if (true): a(); b(); endif;
+            while ($a) if (false): a(); else: b(); c(); endif;
+            while ($a) if (true) a(); else b();
+        "},
+        fixed = indoc! {r"
+            <?php
+
+            if ($a) { a(); } else {}
+            c();
+            if ($a) {}
+            c();
+            foreach ($a as $b) {}
+            c();
+            while ($a) { a(); b(); }
+            while ($a) { b(); c(); }
+            while ($a)  a(); 
         "}
     }
 
